@@ -1,38 +1,46 @@
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
-import httpx
-
-from .provider import IettProvider
-from .eta import Stop, nearest_vehicle_etas
-from .catalog import StopCatalog
-from .route_catalog import RouteCatalog
-from .arrivals import IettArrivalProvider
-from .history import VehicleHistory
-from .config import settings
-from math import cos, radians
+import asyncio
 import re
 import time
-from collections import defaultdict, deque
+from collections import deque
+from math import cos, radians
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .arrivals import IettArrivalProvider
+from .cache import UpstreamError
+from .catalog import StopCatalog
+from .config import settings
+from .eta import Stop, nearest_vehicle_etas
+from .history import VehicleHistory
+from .provider import IettProvider
+from .route_catalog import RouteCatalog
+from .site import route_pins, search_items
+
+# Kaynak ağacından çalışırken cwd'den bağımsızdır; kurulu pakette cwd/static kullanılır.
+_source_static = Path(__file__).resolve().parents[2] / "static"
+STATIC_DIR = _source_static if _source_static.is_dir() else Path("static")
 
 app = FastAPI(
     title="İETT Transit Data API",
     description="İETT canlı araç, hat, durak ve varış verilerini geliştiriciler için sade REST cevaplarına dönüştürür.",
-    version="1.0.0",
+    version="1.1.0",
     contact={"name": "iett-transit-api", "url": "https://github.com/mtarslan08/iett-transit-api"},
 )
-app.add_middleware(CORSMiddleware, allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()] or ["*"], allow_methods=["GET", "POST"], allow_headers=["*"])
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 provider = IettProvider()
 stop_catalog = StopCatalog()
 route_catalog = RouteCatalog()
 arrival_provider = IettArrivalProvider()
-vehicle_history = VehicleHistory()
-_request_log: dict[str, deque[float]] = defaultdict(deque)
+vehicle_history = VehicleHistory(retention_hours=settings.history_retention_hours)
+_request_log: dict[str, deque[float]] = {}
 RATE_LIMIT_WINDOW = 60
 RATE_LIMIT_REQUESTS = 120
+# Durağa en yakın araç, ancak varışı bu kadar yakınsa o sefer sayılır.
+MATCH_MAX_ETA_MINUTES = 3
 
 
 def api_response(data, *, source: str = "iett", fetched_at=None, stale: bool = False) -> dict:
@@ -44,16 +52,25 @@ async def public_api_rate_limit(request: Request, call_next):
     if request.url.path.startswith("/api/v1/"):
         client = request.client.host if request.client else "unknown"
         now = time.monotonic()
-        bucket = _request_log[client]
+        bucket = _request_log.setdefault(client, deque())
         while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW:
             bucket.popleft()
         if len(bucket) >= RATE_LIMIT_REQUESTS:
-            return JSONResponse({"error": {"code": "rate_limited", "message": "Dakikalık istek limiti aşıldı."}}, status_code=429, headers={"Retry-After": "60"})
+            return JSONResponse({"error": {"code": "rate_limited", "message": "Dakikalık istek limiti aşıldı."}}, status_code=429, headers={"Retry-After": str(max(1, int(RATE_LIMIT_WINDOW - (now - bucket[0])) + 1))})
         bucket.append(now)
         if len(_request_log) > 1000:
-            for address in [address for address, values in _request_log.items() if not values]:
-                _request_log.pop(address, None)
+            for address in [address for address, values in _request_log.items() if now - values[-1] >= RATE_LIMIT_WINDOW]:
+                del _request_log[address]
     return await call_next(request)
+
+
+# Rate limit katmanından sonra eklenir ki 429 yanıtları da CORS başlığı taşısın.
+app.add_middleware(CORSMiddleware, allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()] or ["*"], allow_methods=["GET", "POST"], allow_headers=["*"])
+
+
+@app.exception_handler(UpstreamError)
+async def upstream_error(request: Request, error: UpstreamError):
+    return JSONResponse({"error": {"code": "upstream_unavailable", "message": str(error)}}, status_code=503, headers={"Retry-After": "30"})
 
 
 def _route_points(route_rows: list[dict]) -> list[tuple[float, float]]:
@@ -83,7 +100,7 @@ def _distance_to_route_km(lon: float, lat: float, points: list[tuple[float, floa
 
 @app.get("/")
 async def home():
-    return FileResponse("static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
 
 
 @app.get("/health")
@@ -100,11 +117,12 @@ async def detailed_health() -> dict:
 async def live_vehicles():
     snapshot = await provider.fetch()
     if snapshot.vehicles:
-        vehicle_history.save(snapshot.vehicles, snapshot.fetched_at)
+        await asyncio.to_thread(vehicle_history.save, snapshot.vehicles, snapshot.fetched_at)
     return {
         "available": snapshot.source not in {"unavailable", "not-configured"},
         "fetched_at": snapshot.fetched_at,
         "source": snapshot.source,
+        "stale": snapshot.stale,
         "vehicles": snapshot.vehicles,
     }
 
@@ -148,25 +166,13 @@ async def route_search(q: str = ""):
     query = q.strip()
     if len(query) < 2:
         return {"items": []}
-    async with httpx.AsyncClient(timeout=10) as client:
-        response = await client.get(
-            "https://iett.istanbul/tr/RouteStation/GetSearchItems",
-            params={"key": query, "langid": 1},
-        )
-        response.raise_for_status()
-        items = response.json().get("list", [])
-    return {"items": [{"code": item.get("Code"), "name": item.get("Name")} for item in items if item.get("Code")]}
+    items = await search_items(query)
+    return {"items": [{"code": item.get("Code"), "name": item.get("Name")} for item in items]}
 
 
 @app.get("/api/routes/{line_code}/map")
 async def route_map(line_code: str):
-    async with httpx.AsyncClient(timeout=15) as client:
-        response = await client.get(
-            "https://iett.istanbul/tr/RouteStation/GetRoutePinV2",
-            params={"q": f"{line_code.upper()}_G_D0"},
-        )
-        response.raise_for_status()
-        return {"line": line_code.upper(), "routes": response.json()}
+    return {"line": line_code.upper(), "routes": await route_pins(line_code)}
 
 
 @app.get("/api/live/vehicles/near-route")
@@ -179,18 +185,13 @@ async def vehicles_near_route(line_code: str):
             "line": line_code.upper(),
             "vehicles": exact_snapshot.vehicles,
             "fetched_at": exact_snapshot.fetched_at,
+            "stale": exact_snapshot.stale,
             "matching_method": "iett-official-line-soap",
             "line_verified": True,
             "note": "Resmi İETT GetHatOtoKonum_json akışından alındı.",
         }
-    async with httpx.AsyncClient(timeout=15) as client:
-        route_response = await client.get(
-            "https://iett.istanbul/tr/RouteStation/GetRoutePinV2",
-            params={"q": f"{line_code.upper()}_G_D0"},
-        )
-        route_response.raise_for_status()
-    route_rows = route_response.json()
-    places = [p for r in route_rows for p in r.get("stationPlaces", [])]
+    route_rows = await route_pins(line_code)
+    places = [p for r in route_rows for p in r.get("stationPlaces") or []]
     if not places:
         return {"available": False, "vehicles": []}
     snapshot = await provider.fetch()
@@ -201,6 +202,7 @@ async def vehicles_near_route(line_code: str):
         "line": line_code.upper(),
         "vehicles": nearby,
         "fetched_at": snapshot.fetched_at,
+        "stale": snapshot.stale,
         "matching_method": "route-proximity",
         "line_verified": False,
         "radius_meters": 100,
@@ -210,22 +212,17 @@ async def vehicles_near_route(line_code: str):
 
 @app.get("/api/live/arrivals")
 async def arrivals(stop_code: str, line_code: str):
-    result = await arrival_provider.fetch(stop_code, line_code)
-    # WMyBus ETA kaydında çoğu zaman plaka yok. Aynı hattın resmi canlı
-    # akışındaki nearest_stop_id ile yalnızca güvenli, doğrudan eşleşme yap.
-    exact = await provider.fetch_line(line_code)
+    result, exact = await asyncio.gather(arrival_provider.fetch(stop_code, line_code), provider.fetch_line(line_code))
+    # WMyBus ETA kaydında çoğu zaman plaka yok. Plaka yalnızca eşleşme tekse
+    # eklenir: durağa en yakın tek araç ve gelmek üzere olan tek sefer.
     candidates = []
     if exact:
-        candidates = [v for v in exact.vehicles if v.nearest_stop_id == str(stop_code) and (v.plate or v.door_number)]
-    enriched = []
-    for index, item in enumerate(result.get("arrivals", [])):
-        value = item.model_dump() if hasattr(item, "model_dump") else dict(item)
-        if index < len(candidates):
-            vehicle = candidates[index]
-            value.update({"plate": vehicle.plate, "door_number": vehicle.door_number, "direction": vehicle.direction, "match_confidence": "exact-stop"})
-        else:
-            value["match_confidence"] = "unmatched"
-        enriched.append(value)
+        candidates = [v for v in exact.vehicles if v.nearest_stop_id == stop_code.strip() and (v.plate or v.door_number)]
+    enriched = [{**item.model_dump(), "match_confidence": "unmatched"} for item in result["arrivals"]]
+    imminent = [item for item in enriched if item["eta_minutes"] <= MATCH_MAX_ETA_MINUTES]
+    if len(candidates) == 1 and len(imminent) == 1:
+        vehicle = candidates[0]
+        imminent[0].update({"plate": vehicle.plate, "door_number": vehicle.door_number, "direction": vehicle.direction, "match_confidence": "exact-stop"})
     return {**result, "arrivals": enriched, "vehicle_match_count": len(candidates)}
 
 
@@ -234,13 +231,13 @@ async def arrivals(stop_code: str, line_code: str):
 @app.get("/api/v1/vehicles", tags=["vehicles"])
 async def v1_vehicles():
     result = await live_vehicles()
-    return api_response(result["vehicles"], source=result["source"], fetched_at=result["fetched_at"], stale=not result["available"])
+    return api_response(result["vehicles"], source=result["source"], fetched_at=result["fetched_at"], stale=result["stale"] or not result["available"])
 
 
 @app.get("/api/v1/vehicles/{line_code}", tags=["vehicles"])
 async def v1_line_vehicles(line_code: str):
     result = await vehicles_near_route(line_code)
-    return api_response(result["vehicles"], source=result.get("matching_method", "iett"), fetched_at=result.get("fetched_at"), stale=not result.get("available", False)) | {"line": line_code.upper(), "line_verified": result.get("line_verified", False)}
+    return api_response(result["vehicles"], source=result.get("matching_method", "iett"), fetched_at=result.get("fetched_at"), stale=result.get("stale", False) or not result.get("available", False)) | {"line": line_code.upper(), "line_verified": result.get("line_verified", False)}
 
 
 @app.get("/api/v1/lines/{line_code}", tags=["lines"])
@@ -255,6 +252,19 @@ async def v1_stops():
     return api_response(result["stops"], source="iett-stop-catalog") | {"count": result["count"]}
 
 
+@app.get("/api/v1/stops/nearby", tags=["stops"])
+async def v1_nearby_stops(
+    latitude: float = Query(ge=-90, le=90),
+    longitude: float = Query(ge=-180, le=180),
+    radius_m: int = Query(500, ge=1, le=5000),
+    limit: int = Query(10, ge=1, le=100),
+):
+    """Verilen konuma en yakın duraklar; uzaklık kuş uçuşudur."""
+    found = await stop_catalog.nearby(latitude, longitude, radius_m, limit)
+    data = [{**stop.model_dump(), "distance_m": meters} for stop, meters in found]
+    return api_response(data, source="iett-stop-catalog") | {"count": len(data)}
+
+
 @app.get("/api/v1/stops/{stop_code}", tags=["stops"])
 async def v1_stop(stop_code: str):
     items = await stop_catalog.fetch()
@@ -267,7 +277,7 @@ async def v1_stop(stop_code: str):
 @app.get("/api/v1/stops/{stop_code}/arrivals", tags=["arrivals"])
 async def v1_stop_arrivals(stop_code: str, line_code: str):
     result = await arrivals(stop_code, line_code)
-    return api_response(result["arrivals"], source=result.get("source", "iett"), fetched_at=result.get("fetched_at"), stale=not result.get("available", False)) | {"stop_code": stop_code, "line": line_code.upper(), "vehicle_match_count": result.get("vehicle_match_count", 0)}
+    return api_response(result["arrivals"], source=result.get("source", "iett"), fetched_at=result.get("fetched_at"), stale=result.get("stale", False) or not result.get("available", False)) | {"stop_code": stop_code, "line": line_code.upper(), "vehicle_match_count": result.get("vehicle_match_count", 0)}
 
 
 @app.post("/api/eta")

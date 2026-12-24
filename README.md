@@ -32,6 +32,7 @@ Python PATH’te değilse `py` yerine kurulu Python yolunu kullanabilirsin.
 | `GET /api/v1/vehicles/{line_code}` | Bir hattın canlı araçları |
 | `GET /api/v1/lines/{line_code}` | Hat yönleri ve durakları |
 | `GET /api/v1/stops` | Durak kataloğu |
+| `GET /api/v1/stops/nearby?latitude=41.0&longitude=29.0` | Konuma en yakın duraklar (`radius_m`, `limit`) |
 | `GET /api/v1/stops/{stop_code}` | Tek durak bilgisi |
 | `GET /api/v1/stops/{stop_code}/arrivals?line_code=KM34` | Durak-hat varışları |
 
@@ -56,6 +57,7 @@ Canlı kaynaklar geçici olarak yanıt vermezse cache ve retry mekanizmaları ku
 ## Geliştirme
 
 ```powershell
+pip install -e ".[dev]"
 pytest -q
 ```
 

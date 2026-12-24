@@ -1,11 +1,12 @@
 import re
 import asyncio
-import time
 from datetime import UTC, datetime
 
 import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel
+
+from .cache import AsyncTTLCache, UpstreamError
 
 
 class Arrival(BaseModel):
@@ -13,6 +14,7 @@ class Arrival(BaseModel):
     origin: str | None = None
     departure_time: str | None = None
     eta_minutes: int | None = None
+    plate: str | None = None
     door_number: str | None = None
     direction: str | None = None
     last_location: str | None = None
@@ -23,43 +25,34 @@ class IettArrivalProvider:
     url = "https://iett.istanbul/WMyBus"
 
     def __init__(self) -> None:
-        self._cache: dict[tuple[str, str], tuple[float, dict]] = {}
-        self._lock = asyncio.Lock()
+        # Dakika bazlı varışlar hızla eskir; bir dakikadan eski veri gösterilmez.
+        self._cache = AsyncTTLCache(max_entries=1024, max_stale=60)
         self.last_error: str | None = None
         self.last_success_at: datetime | None = None
 
     async def fetch(self, stop_code: str, line_code: str) -> dict:
         key = (stop_code.strip(), line_code.strip().upper())
-        cached = self._cache.get(key)
-        if cached and time.monotonic() < cached[0]:
-            return cached[1]
-        async with self._lock:
-            cached = self._cache.get(key)
-            if cached and time.monotonic() < cached[0]:
-                return cached[1]
+        try:
+            result, stale = await self._cache.get(key, lambda: self._load(*key), ttl=15)
+        except UpstreamError:
+            return {"available": False, "stale": True, "fetched_at": datetime.now(UTC), "source": self.url, "line": key[1], "arrivals": []}
+        return {**result, "stale": stale}
+
+    async def _load(self, stop_code: str, line_code: str) -> dict:
+        for attempt in range(3):
             try:
-                result = None
-                for attempt in range(3):
-                    try:
-                        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-                            response = await client.get(self.url, params={"dcode": key[0], "hcode": key[1]})
-                            response.raise_for_status()
-                        result = self._parse(response.text, key[1])
-                        break
-                    except httpx.HTTPError:
-                        if attempt == 2:
-                            raise
-                        await asyncio.sleep(0.35 * (attempt + 1))
-                assert result is not None
+                async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+                    response = await client.get(self.url, params={"dcode": stop_code, "hcode": line_code})
+                    response.raise_for_status()
+                result = self._parse(response.text, line_code)
                 self.last_success_at = result["fetched_at"]
                 self.last_error = None
-            except (httpx.HTTPError, ValueError):
-                self.last_error = "İETT durak varış kaynağı alınamadı"
-                if cached:
-                    return cached[1]
-                return {"available": False, "fetched_at": datetime.now(UTC), "source": self.url, "line": key[1], "arrivals": []}
-            self._cache[key] = (time.monotonic() + 15, result)
-            return result
+                return result
+            except (httpx.HTTPError, ValueError) as error:
+                if attempt == 2:
+                    self.last_error = "İETT durak varış kaynağı alınamadı"
+                    raise UpstreamError(self.last_error) from error
+                await asyncio.sleep(0.35 * (attempt + 1))
 
     def status(self) -> dict:
         return {"source": self.url, "last_success_at": self.last_success_at, "last_error": self.last_error}

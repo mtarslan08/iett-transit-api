@@ -1,28 +1,35 @@
 import asyncio
 import json
-import time
 
 from zeep import Client
 
+from .cache import AsyncTTLCache, UpstreamError
 from .config import settings
-from .eta import Stop
+from .eta import Stop, distance_km
 
 
 class StopCatalog:
     def __init__(self) -> None:
-        self._stops: list[Stop] | None = None
-        self._expires_at = 0.0
-        self._lock = asyncio.Lock()
+        self._cache = AsyncTTLCache(max_entries=1, retry_after=30)
 
     async def fetch(self) -> list[Stop]:
-        if self._stops is not None and time.monotonic() < self._expires_at:
-            return self._stops
-        async with self._lock:
-            if self._stops is not None and time.monotonic() < self._expires_at:
-                return self._stops
-            self._stops = await asyncio.to_thread(self._fetch_soap)
-            self._expires_at = time.monotonic() + 86400
-            return self._stops
+        stops, _ = await self._cache.get("stops", self._load, ttl=lambda stops: 86400 if stops else 300)
+        return stops
+
+    async def _load(self) -> list[Stop]:
+        try:
+            return await asyncio.to_thread(self._fetch_soap)
+        except Exception as error:  # zeep/requests/XML hatalarının ortak bir üst sınıfı yok.
+            raise UpstreamError("İETT durak kataloğu alınamadı") from error
+
+    async def nearby(self, latitude: float, longitude: float, radius_m: int, limit: int) -> list[tuple[Stop, int]]:
+        """Yarıçap içindeki durakları metre cinsinden uzaklığa göre sıralar."""
+        found: dict[str, tuple[Stop, int]] = {}
+        for stop in await self.fetch():
+            meters = round(distance_km(latitude, longitude, stop.latitude, stop.longitude) * 1000)
+            if meters <= radius_m and (stop.id not in found or meters < found[stop.id][1]):
+                found[stop.id] = (stop, meters)
+        return sorted(found.values(), key=lambda pair: pair[1])[:limit]
 
     def _fetch_soap(self) -> list[Stop]:
         if not settings.iett_stops_wsdl_url:
@@ -37,10 +44,13 @@ class StopCatalog:
             stop_id = row.get("DurakKodu", row.get("id"))
             if lat is None or lon is None or stop_id is None:
                 continue
-            stops.append(Stop(
-                id=str(stop_id),
-                name=str(row.get("DurakAdi", row.get("name", stop_id))),
-                latitude=float(lat), longitude=float(lon),
-                line=row.get("HatKodu", row.get("line")),
-            ))
+            try:
+                stops.append(Stop(
+                    id=str(stop_id),
+                    name=str(row.get("DurakAdi", row.get("name", stop_id))),
+                    latitude=float(lat), longitude=float(lon),
+                    line=row.get("HatKodu", row.get("line")),
+                ))
+            except (ValueError, TypeError):
+                continue  # Tek bozuk kayıt tüm kataloğu düşürmesin.
         return stops

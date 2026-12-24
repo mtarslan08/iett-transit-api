@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     iett_request_timeout_seconds: float = 10
     live_cache_seconds: int = 20
     max_vehicle_age_seconds: int = 180
+    history_retention_hours: int = 24
     cors_origins: str = "*"
 
     model_config = SettingsConfigDict(env_file=".env", env_prefix="", extra="ignore")

@@ -22,3 +22,6 @@ class LiveSnapshot(BaseModel):
     fetched_at: datetime
     source: str
     vehicles: list[Vehicle]
+    stale: bool = False
+    raw_count: int = 0
+    expired_count: int = 0

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>İETT Canlı Otobüs</title>
   <link rel="stylesheet" href="/static/styles.css" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
 </head>
 <body>
   <main class="container">
@@ -25,7 +25,8 @@
         <button id="search"><span>Takibi başlat</span><b>→</b></button>
       </div>
       <div class="quick-actions"><button id="favorite" class="secondary" type="button">☆ Favoriye ekle</button><button id="locate" class="secondary" type="button">⌖ Konumumu kullan</button><button id="notify" class="secondary" type="button">🔔 Bildirimleri aç</button></div>
-      <p id="message" class="muted">Bir hat kodu ve durak kodu girerek canlı takibi başlat.</p>
+      <div id="choices" class="favorite-list choices hidden"></div>
+      <p id="message" class="muted" role="status">Bir hat kodu ve durak kodu girerek canlı takibi başlat.</p>
     </section>
     <section id="route" class="panel hidden"></section>
     <section class="panel map-panel"><div class="section-title"><div><span class="kicker">GÜZERGÂH</span><h2>Hat haritası</h2></div><span id="live-status" class="status-chip">Beklemede</span></div><div id="map" class="map"><div class="map-empty"><span class="map-icon">⌖</span><span>Hat araması yaptığında harita burada görünecek.</span></div></div><div class="map-legend"><span><i class="dot stop-dot"></i>Durak</span><span><i class="dot bus-dot"></i>Canlı araç</span><span class="legend-note">Konumlar yaklaşık olabilir</span></div></section>
@@ -37,6 +38,6 @@
     <section id="favorites" class="panel hidden"><div class="section-title"><div><span class="kicker">KAYITLILAR</span><h2>Favori takipler</h2></div></div><div id="favorite-list" class="favorite-list"></div></section>
   </main>
   <script src="/static/app.js"></script>
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 </body>
 </html>

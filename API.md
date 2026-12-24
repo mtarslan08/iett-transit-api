@@ -30,6 +30,7 @@ curl "http://localhost:8000/api/v1/stops/225972/arrivals?line_code=KM34"
 | `GET /api/v1/vehicles/{line}` | Belirli hattın araçları |
 | `GET /api/v1/lines/{line}` | Hat yönleri ve durakları |
 | `GET /api/v1/stops` | Durak kataloğu |
+| `GET /api/v1/stops/nearby?latitude=41.0&longitude=29.0` | Konuma en yakın duraklar (`radius_m`, `limit`) |
 | `GET /api/v1/stops/{code}` | Tek durak |
 | `GET /api/v1/stops/{code}/arrivals?line_code=KM34` | Durak-hat varışları |
 | `GET /health/detailed` | Kaynak sağlık ve son hata bilgisi |
@@ -47,7 +48,11 @@ curl "http://localhost:8000/api/v1/stops/225972/arrivals?line_code=KM34"
 }
 ```
 
-`stale: true`, kaynağın boş veya son başarılı verinin kullanılamadığı anlamına gelir. Plaka eşleşmesi yoksa `plate` alanı `null` kalır; API veri uydurmaz.
+`stale: true`, kaynağın boş olduğu veya yanıt vermediği için önceki verinin döndürüldüğü anlamına gelir. Araç konumları en fazla 5 dakika, varışlar en fazla 1 dakika bu şekilde sunulur.
+
+Plaka, yalnızca durağa en yakın tek araç ve 3 dakika içinde gelecek tek sefer varsa eklenir; aksi hâlde `plate` alanı `null` kalır.
+
+Hat arama, harita ve durak kataloğunda kaynak yanıt vermezse `503` ve `upstream_unavailable` hata kodu döner.
 
 Durak bulunamazsa sürümlü API `404` döndürür. `/api/eta` eski uyumluluk için tutulur ve deneysel bir tahmin üretir; yeni kullanıcılar `/api/v1` endpoint’lerini kullanmalıdır.
 

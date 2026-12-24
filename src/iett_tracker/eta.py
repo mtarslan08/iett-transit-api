@@ -1,5 +1,4 @@
 from math import asin, cos, radians, sin, sqrt
-from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
 
