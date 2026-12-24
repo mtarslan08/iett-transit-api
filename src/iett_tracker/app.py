@@ -1,5 +1,4 @@
 import asyncio
-import re
 import time
 from collections import deque
 from math import cos, radians
@@ -37,10 +36,13 @@ route_catalog = RouteCatalog()
 arrival_provider = IettArrivalProvider()
 vehicle_history = VehicleHistory(retention_hours=settings.history_retention_hours)
 _request_log: dict[str, deque[float]] = {}
+_background_tasks: set[asyncio.Task] = set()
 RATE_LIMIT_WINDOW = 60
 RATE_LIMIT_REQUESTS = 120
 # Durağa en yakın araç, ancak varışı bu kadar yakınsa o sefer sayılır.
 MATCH_MAX_ETA_MINUTES = 3
+# Varışlar, plaka eşleştirmesi için araç kaynağını en fazla bu kadar bekler.
+MATCH_WAIT_SECONDS = 3
 
 
 def api_response(data, *, source: str = "iett", fetched_at=None, stale: bool = False) -> dict:
@@ -73,22 +75,13 @@ async def upstream_error(request: Request, error: UpstreamError):
     return JSONResponse({"error": {"code": "upstream_unavailable", "message": str(error)}}, status_code=503, headers={"Retry-After": "30"})
 
 
-def _route_points(route_rows: list[dict]) -> list[tuple[float, float]]:
-    points = []
-    for row in route_rows:
-        for segment in str(row.get("line", "")).split("|"):
-            pairs = re.findall(r"([\d.]+)\s+([\d.]+)", segment)
-            points.extend((float(lon), float(lat)) for lon, lat in pairs)
-    return points
-
-
-def _distance_to_route_km(lon: float, lat: float, points: list[tuple[float, float]]) -> float:
+def _distance_to_route_km(lon: float, lat: float, points: list[list[float]]) -> float:
     if len(points) < 2:
         return 999
     scale_x = 111.32 * cos(radians(lat))
     scale_y = 111.32
     best = 999.0
-    for (x1, y1), (x2, y2) in zip(points, points[1:]):
+    for (y1, x1), (y2, x2) in zip(points, points[1:]):
         ax, ay = (lon - x1) * scale_x, (lat - y1) * scale_y
         bx, by = (x2 - x1) * scale_x, (y2 - y1) * scale_y
         length_sq = bx * bx + by * by
@@ -195,8 +188,7 @@ async def vehicles_near_route(line_code: str):
     if not places:
         return {"available": False, "vehicles": []}
     snapshot = await provider.fetch()
-    points = _route_points(route_rows)
-    nearby = [v for v in snapshot.vehicles if _distance_to_route_km(v.longitude, v.latitude, points) <= 0.1]
+    nearby = [v for v in snapshot.vehicles if any(_distance_to_route_km(v.longitude, v.latitude, row["path"]) <= 0.1 for row in route_rows)]
     return {
         "available": bool(nearby),
         "line": line_code.upper(),
@@ -212,7 +204,13 @@ async def vehicles_near_route(line_code: str):
 
 @app.get("/api/live/arrivals")
 async def arrivals(stop_code: str, line_code: str):
-    result, exact = await asyncio.gather(arrival_provider.fetch(stop_code, line_code), provider.fetch_line(line_code))
+    # Süre dolarsa görev iptal edilmez; sonucu cache'e yazılır ve sonraki isteğe yetişir.
+    vehicle_task = asyncio.create_task(provider.fetch_line(line_code))
+    _background_tasks.add(vehicle_task)
+    vehicle_task.add_done_callback(_background_tasks.discard)
+    result = await arrival_provider.fetch(stop_code, line_code)
+    done, _ = await asyncio.wait({vehicle_task}, timeout=MATCH_WAIT_SECONDS)
+    exact = vehicle_task.result() if done else None
     # WMyBus ETA kaydında çoğu zaman plaka yok. Plaka yalnızca eşleşme tekse
     # eklenir: durağa en yakın tek araç ve gelmek üzere olan tek sefer.
     candidates = []

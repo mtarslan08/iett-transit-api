@@ -91,3 +91,17 @@ def test_rate_limit_has_cors_headers_and_forgets_idle_clients(client, monkeypatc
 
 def test_home_page_is_served(client):
     assert client.get("/").status_code == 200
+
+
+def test_slow_vehicle_source_does_not_block_arrivals(client, monkeypatch):
+    mock_arrivals(monkeypatch, [2], [])
+
+    async def slow(line_code):
+        await module.asyncio.sleep(5)
+
+    monkeypatch.setattr(module.provider, "fetch_line", slow)
+    monkeypatch.setattr(module, "MATCH_WAIT_SECONDS", 0.01)
+    started = module.time.monotonic()
+    data = client.get("/api/v1/stops/100/arrivals?line_code=KM34").json()["data"]
+    assert data[0]["eta_minutes"] == 2
+    assert module.time.monotonic() - started < 2

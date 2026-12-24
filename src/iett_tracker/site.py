@@ -1,4 +1,7 @@
 """iett.istanbul sitesinin JSON uçları."""
+import asyncio
+import re
+
 import httpx
 
 from .cache import AsyncTTLCache, UpstreamError
@@ -29,12 +32,22 @@ async def search_items(query: str) -> list[dict]:
     return items
 
 
+def _line_points(geometry: object) -> list[list[float]]:
+    """LINESTRING metnini [enlem, boylam] listesine çevirir."""
+    return [[float(lat), float(lon)] for lon, lat in re.findall(r"(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)", str(geometry or ""))]
+
+
 async def route_pins(line_code: str) -> list[dict]:
+    """Hattın gidiş (G) ve dönüş (D) güzergâhları."""
     code = line_code.strip().upper()
 
     async def load() -> list[dict]:
-        payload = await _get_json("GetRoutePinV2", {"q": f"{code}_G_D0"})
-        return payload if isinstance(payload, list) else []
+        payloads = await asyncio.gather(*(_get_json("GetRoutePinV2", {"q": f"{code}_{way}_D0"}) for way in "GD"))
+        return [
+            {**row, "direction": way, "path": _line_points(row.get("line"))}
+            for way, payload in zip("GD", payloads) if isinstance(payload, list)
+            for row in payload
+        ]
 
     rows, _ = await _map_cache.get(code, load, ttl=lambda rows: 86400 if rows else 300)
     return rows

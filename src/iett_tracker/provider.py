@@ -1,11 +1,11 @@
 from datetime import UTC, datetime, timedelta, timezone
 import asyncio
 import json
+import time
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 import httpx
-from zeep import Client
 
 from .cache import AsyncTTLCache, UpstreamError
 from .config import settings
@@ -20,8 +20,8 @@ class IettProvider:
     """İETT cevabını uygulamanın sabit veri modeline dönüştürür."""
 
     def __init__(self) -> None:
-        self._fleet_cache = AsyncTTLCache(max_entries=1, max_stale=300)
-        self._line_cache = AsyncTTLCache(max_entries=256, max_stale=300)
+        self._fleet_cache = AsyncTTLCache(max_entries=1, max_stale=300, retry_after=30)
+        self._line_cache = AsyncTTLCache(max_entries=256, max_stale=300, retry_after=30)
         self._last_snapshot: LiveSnapshot | None = None
         self._last_attempt_at: datetime | None = None
         self._last_error: str | None = None
@@ -46,11 +46,13 @@ class IettProvider:
 
     @staticmethod
     async def _with_retry(load):
+        started = time.monotonic()
         for attempt in range(3):
             try:
                 return await load()
             except SOURCE_ERRORS as error:
-                if attempt == 2:
+                # Yalnızca hızlı hatalar tekrar denenir; yavaş kaynak kullanıcıyı bekletmesin.
+                if attempt == 2 or time.monotonic() - started >= settings.iett_request_timeout_seconds / 2:
                     raise UpstreamError("İETT canlı araç kaynağı alınamadı") from error
                 await asyncio.sleep(0.4 * (attempt + 1))
 
@@ -101,46 +103,36 @@ class IettProvider:
         return line_snapshot.model_copy(update={"vehicles": merged, "stale": stale})
 
     def _fetch_soap_rows(self) -> list[dict]:
-        try:
-            client = Client(wsdl=settings.iett_wsdl_url)
-            payload = client.service.GetFiloAracKonum_json()
-            return json.loads(payload) if isinstance(payload, str) else payload
-        except Exception:
-            # WSDL'deki bozuk AuthHeader tanımını atlayıp ASMX metodunu doğrudan çağır.
-            endpoint = settings.iett_wsdl_url.split("?", 1)[0]
-            envelope = '''<?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="http://tempuri.org/">
-  <SOAP-ENV:Body><ns1:GetFiloAracKonum_json /></SOAP-ENV:Body>
-</SOAP-ENV:Envelope>'''
-            response = httpx.post(endpoint, content=envelope, headers={
-                "Content-Type": "text/xml; charset=utf-8",
-                "SOAPAction": '"http://tempuri.org/GetFiloAracKonum_json"',
-            }, timeout=settings.iett_request_timeout_seconds)
-            response.raise_for_status()
-            root = ET.fromstring(response.content)
-            result = next((node.text for node in root.iter() if node.tag.endswith("Result") and node.text), None)
-            if not result:
-                raise ValueError("İETT SOAP yanıtında araç sonucu bulunamadı")
-            return json.loads(result)
+        body = "<ns1:GetFiloAracKonum_json />"
+        return self._call_soap("GetFiloAracKonum_json", f"<SOAP-ENV:Body>{body}</SOAP-ENV:Body>")
 
     def _fetch_line_soap_rows(self, line_code: str) -> list[dict]:
-        endpoint = settings.iett_wsdl_url.split("?", 1)[0]
         username = escape(settings.iett_api_username or "")
         password = escape(settings.iett_api_password or "")
-        envelope = f'''<?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="http://tempuri.org/">
-  <SOAP-ENV:Header><ns1:AuthHeader><ns1:Username>{username}</ns1:Username><ns1:Password>{password}</ns1:Password></ns1:AuthHeader></SOAP-ENV:Header>
-  <SOAP-ENV:Body><ns1:GetHatOtoKonum_json><ns1:HatKodu>{escape(line_code)}</ns1:HatKodu></ns1:GetHatOtoKonum_json></SOAP-ENV:Body>
-</SOAP-ENV:Envelope>'''
-        response = httpx.post(endpoint, content=envelope.encode(), headers={
+        return self._call_soap("GetHatOtoKonum_json", (
+            f"<SOAP-ENV:Header><ns1:AuthHeader><ns1:Username>{username}</ns1:Username>"
+            f"<ns1:Password>{password}</ns1:Password></ns1:AuthHeader></SOAP-ENV:Header>"
+            f"<SOAP-ENV:Body><ns1:GetHatOtoKonum_json><ns1:HatKodu>{escape(line_code)}</ns1:HatKodu>"
+            "</ns1:GetHatOtoKonum_json></SOAP-ENV:Body>"
+        ))
+
+    @staticmethod
+    def _call_soap(method: str, content: str) -> list[dict]:
+        """WSDL'deki AuthHeader tanımı bozuk olduğu için ASMX metodunu doğrudan çağırır."""
+        envelope = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="http://tempuri.org/">'
+            f"{content}</SOAP-ENV:Envelope>"
+        )
+        response = httpx.post(settings.iett_wsdl_url.split("?", 1)[0], content=envelope.encode(), headers={
             "Content-Type": "text/xml; charset=utf-8",
-            "SOAPAction": '"http://tempuri.org/GetHatOtoKonum_json"',
+            "SOAPAction": f'"http://tempuri.org/{method}"',
         }, timeout=settings.iett_request_timeout_seconds)
         response.raise_for_status()
         root = ET.fromstring(response.content)
         result = next((node.text for node in root.iter() if node.tag.endswith("Result") and node.text), None)
         if not result:
-            raise ValueError("İETT hat SOAP yanıtında araç sonucu bulunamadı")
+            raise ValueError(f"İETT {method} yanıtında araç sonucu bulunamadı")
         return json.loads(result)
 
     def _snapshot(self, rows: list[dict], source: str) -> LiveSnapshot:

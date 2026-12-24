@@ -142,7 +142,7 @@ async function drawRoute(line, isCurrent) {
   map = L.map('map');
   map.fitBounds(points, { padding: [20, 20] });
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-  L.polyline(points, { color: '#238636', weight: 4 }).addTo(map);
+  data.routes.forEach((route) => L.polyline(route.path, { color: route.direction === 'D' ? '#1f6feb' : '#238636', weight: 4 }).addTo(map));
   places.forEach((place) => L.circleMarker([place.lat, place.lng], { radius: 4, color: '#58a6ff' }).bindTooltip(el('span', '', place.stationName || '')).addTo(map));
   vehicleLayer = L.layerGroup().addTo(map);
   mapLine = line;
@@ -174,7 +174,7 @@ function updateSourceAge() {
 }
 
 function vehicleCard(arrival) {
-  const meta = [`Kalkış: ${arrival.departure_time || '-'}`];
+  const meta = [`Saat: ${arrival.departure_time || '-'}`];
   if (arrival.door_number) meta.push(`Kapı: ${arrival.door_number}`);
   if (arrival.match_confidence === 'exact-stop') meta.push('Araç eşleşti');
   return el('article', 'vehicle',
@@ -222,7 +222,7 @@ async function loadLive(isCurrent) {
   if (!isCurrent()) return;
   showArrivals(data);
   notifyArrivals(data.arrivals);
-  await showMap(line, isCurrent);
+  showMap(line, isCurrent); // Beklenmez: yavaş araç kaynağı varışları geciktirmesin.
 }
 
 async function search() {

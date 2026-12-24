@@ -52,6 +52,8 @@ curl "http://localhost:8000/api/v1/stops/225972/arrivals?line_code=KM34"
 
 Plaka, yalnızca durağa en yakın tek araç ve 3 dakika içinde gelecek tek sefer varsa eklenir; aksi hâlde `plate` alanı `null` kalır.
 
+`departure_time`, kaynağın sefer için gösterdiği saattir: araç henüz kalkmadıysa kalkışı, yoldaysa durağa tahmini varışı ifade eder. Süre için `eta_minutes` kullanılmalıdır.
+
 Hat arama, harita ve durak kataloğunda kaynak yanıt vermezse `503` ve `upstream_unavailable` hata kodu döner.
 
 Durak bulunamazsa sürümlü API `404` döndürür. `/api/eta` eski uyumluluk için tutulur ve deneysel bir tahmin üretir; yeni kullanıcılar `/api/v1` endpoint’lerini kullanmalıdır.

@@ -39,9 +39,10 @@ class RouteCatalog:
     async def _fetch_directions(self, line_code: str) -> list[RouteDirection]:
         items = await search_items(line_code)
         name = next((item.get("Name") for item in items if item["Code"].upper() == line_code), None)
-        if not name or " - " not in name:
+        if not name:
             return []
-        start, end = [part.strip() for part in name.split(" - ", 1)]
+        # Kaynakta ayraç hem "A - B" hem "A-B" biçiminde gelebiliyor.
+        start, _, end = (part.strip() for part in name.partition(" - " if " - " in name else "-"))
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 response = await client.get(
@@ -51,7 +52,6 @@ class RouteCatalog:
                 response.raise_for_status()
         except httpx.HTTPError as error:
             raise UpstreamError("İETT hat durakları alınamadı") from error
-        response.encoding = "windows-1254"
         soup = BeautifulSoup(response.text, "html.parser")
         results: list[RouteDirection] = []
         for direction, block in enumerate(soup.select(".line-pass-body"), start=1):
