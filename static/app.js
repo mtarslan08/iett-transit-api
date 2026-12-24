@@ -4,6 +4,7 @@ const stopInput = $('stop');
 const FAVORITES_KEY = 'iett-favorites-v1';
 const REFRESH_MS = 20000;
 const NOTIFY_MINUTES = 5;
+const NEARBY_RADIUS_M = 1000;
 
 let activeQuery = null; // { line, stop, stopName }
 let searchId = 0;
@@ -155,7 +156,8 @@ async function showMap(line, isCurrent) {
     if (!isCurrent() || !map) return;
     const live = await getJson(`/api/live/vehicles/near-route?line_code=${encodeURIComponent(line)}`);
     if (!isCurrent()) return;
-    $('live-status').textContent = live.line_verified ? `${live.vehicles.length} araç · hat doğrulandı` : 'Güzergâha yakın araçlar · hat doğrulanmadı';
+    if (live.line_verified) $('live-status').textContent = `${live.vehicles.length} araç · hat doğrulandı`;
+    else $('live-status').textContent = live.source_available ? 'Güzergâha yakın araçlar · hat doğrulanmadı' : 'Canlı araç kaynağı yanıt vermiyor';
     vehicleLayer.clearLayers();
     for (const vehicle of live.vehicles) {
       L.circleMarker([vehicle.latitude, vehicle.longitude], { radius: 8, color: '#071412', weight: 2, fillColor: '#55d6be', fillOpacity: 1 }).bindPopup(vehiclePopup(vehicle, line)).addTo(vehicleLayer);
@@ -312,24 +314,47 @@ function renderFavorites() {
   }));
 }
 
+function distanceMeters(lat1, lng1, lat2, lng2) {
+  const rad = Math.PI / 180;
+  const a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lng2 - lng1) * rad / 2) ** 2;
+  return Math.round(2 * 6371008.8 * Math.asin(Math.sqrt(a)));
+}
+
+// Hat durakları kod, harita durakları konum taşır; ikisi aynı sıradadır ve ad ile doğrulanır.
+async function nearbyLineStops(line, coords) {
+  const [route, data] = await Promise.all([getRoute(line), getJson(`/api/routes/${encodeURIComponent(line)}/map`)]);
+  const shortName = (name) => upper(name).split('-')[0].trim();
+  const located = (route.directions || []).flatMap((direction, way) => direction.stops.flatMap((stop, index) => {
+    const place = data.routes.find((item) => item.direction === 'GD'[way])?.stationPlaces?.[index];
+    if (!place || shortName(place.stationName) !== shortName(stop.name)) return [];
+    return [{ id: stop.stop_id, name: stop.name, distance_m: distanceMeters(coords.latitude, coords.longitude, Number(place.lat), Number(place.lng)) }];
+  }));
+  if (!located.length) return null;
+  const nearest = located.filter((stop) => stop.distance_m <= NEARBY_RADIUS_M).sort((a, b) => a.distance_m - b.distance_m);
+  return nearest.filter((stop, index) => nearest.findIndex((other) => other.id === stop.id) === index);
+}
+
+async function nearbyCatalogStops(coords) {
+  const data = await getJson(`/api/v1/stops/nearby?latitude=${coords.latitude}&longitude=${coords.longitude}&radius_m=${NEARBY_RADIUS_M}&limit=100`);
+  return data.data;
+}
+
 function locate() {
   if (!navigator.geolocation) { say('Bu tarayıcı konum paylaşımını desteklemiyor.'); return; }
   say('Konum alınıyor...');
   navigator.geolocation.getCurrentPosition(async ({ coords }) => {
+    const line = lineCode();
+    say('Yakındaki duraklar aranıyor...');
     try {
-      const line = lineCode();
-      const [nearby, route] = await Promise.all([
-        getJson(`/api/v1/stops/nearby?latitude=${coords.latitude}&longitude=${coords.longitude}&radius_m=1000&limit=100`),
-        line ? getRoute(line) : null,
-      ]);
-      const onLine = new Set(route ? routeStops(route).map((stop) => stop.stop_id) : []);
-      const stops = nearby.data.filter((stop) => !onLine.size || onLine.has(stop.id)).slice(0, 6)
+      // Hat girildiyse şehir geneli katalog gerekmez; katalog kapalıyken de çalışır.
+      const lineStops = line ? await nearbyLineStops(line, coords).catch(() => null) : null;
+      const stops = (lineStops || await nearbyCatalogStops(coords)).slice(0, 6)
         .map((stop) => ({ stop_id: stop.id, name: stop.name, note: `${stop.distance_m} m · ${stop.id}` }));
       showStopChoices('Yakındaki duraklar', stops);
-      const scope = onLine.size ? `${line} hattının ` : '';
+      const scope = lineStops ? `${line} hattının ` : '';
       say(stops.length ? `Sana en yakın ${scope}durağını seç.` : `1 km içinde ${scope}durağı bulunamadı.`);
     } catch (_) {
-      say('Yakındaki duraklar alınamadı; biraz sonra tekrar dene.');
+      say(line ? 'Yakındaki duraklar alınamadı; biraz sonra tekrar dene.' : 'Durak kataloğu yanıt vermiyor. Hat numarasını girip tekrar dene; o hattın durakları gösterilir.');
     }
   }, () => say('Konum alınamadı; tarayıcı iznini kontrol et.'), { timeout: 10000 });
 }

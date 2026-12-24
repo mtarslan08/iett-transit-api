@@ -1,11 +1,13 @@
 import asyncio
-import json
-
-from zeep import Client
+import re
 
 from .cache import AsyncTTLCache, UpstreamError
 from .config import settings
 from .eta import Stop, distance_km
+from .soap import SOURCE_ERRORS, call_soap
+
+# Tüm şehrin durakları tek yanıtta gelir; canlı konumlardan uzun sürebilir.
+CATALOG_TIMEOUT_SECONDS = 40
 
 
 class StopCatalog:
@@ -19,7 +21,7 @@ class StopCatalog:
     async def _load(self) -> list[Stop]:
         try:
             return await asyncio.to_thread(self._fetch_soap)
-        except Exception as error:  # zeep/requests/XML hatalarının ortak bir üst sınıfı yok.
+        except SOURCE_ERRORS as error:
             raise UpstreamError("İETT durak kataloğu alınamadı") from error
 
     async def nearby(self, latitude: float, longitude: float, radius_m: int, limit: int) -> list[tuple[Stop, int]]:
@@ -34,23 +36,30 @@ class StopCatalog:
     def _fetch_soap(self) -> list[Stop]:
         if not settings.iett_stops_wsdl_url:
             return []
-        client = Client(wsdl=settings.iett_stops_wsdl_url)
-        payload = client.service.GetDurak_json(DurakKodu="")
-        rows = json.loads(payload) if isinstance(payload, str) else payload
+        rows = call_soap(
+            settings.iett_stops_wsdl_url, "GetDurak_json",
+            "<SOAP-ENV:Body><ns1:GetDurak_json><ns1:DurakKodu></ns1:DurakKodu></ns1:GetDurak_json></SOAP-ENV:Body>",
+            CATALOG_TIMEOUT_SECONDS,
+        )
+        stops = self._parse(rows)
+        if rows and not stops:
+            raise ValueError("İETT durak kayıtlarının biçimi tanınmadı")
+        return stops
+
+    @staticmethod
+    def _parse(rows: list[dict]) -> list[Stop]:
+        """Koordinat kaynakta "POINT (boylam enlem)" metni olarak gelir."""
         stops: list[Stop] = []
         for row in rows:
-            lat = row.get("Enlem", row.get("latitude"))
-            lon = row.get("Boylam", row.get("longitude"))
-            stop_id = row.get("DurakKodu", row.get("id"))
-            if lat is None or lon is None or stop_id is None:
+            point = re.search(r"POINT\s*\(\s*([\d.]+)\s+([\d.]+)\s*\)", str(row.get("KOORDINAT")))
+            stop_id = row.get("SDURAKKODU")
+            if not point or stop_id is None:
                 continue
             try:
                 stops.append(Stop(
-                    id=str(stop_id),
-                    name=str(row.get("DurakAdi", row.get("name", stop_id))),
-                    latitude=float(lat), longitude=float(lon),
-                    line=row.get("HatKodu", row.get("line")),
+                    id=str(stop_id), name=str(row.get("SDURAKADI") or stop_id).strip(),
+                    latitude=float(point[2]), longitude=float(point[1]),
                 ))
-            except (ValueError, TypeError):
+            except ValueError:
                 continue  # Tek bozuk kayıt tüm kataloğu düşürmesin.
         return stops

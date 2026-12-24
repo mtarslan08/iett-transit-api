@@ -175,6 +175,7 @@ async def vehicles_near_route(line_code: str):
     if exact_snapshot is not None:
         return {
             "available": bool(exact_snapshot.vehicles),
+            "source_available": True,
             "line": line_code.upper(),
             "vehicles": exact_snapshot.vehicles,
             "fetched_at": exact_snapshot.fetched_at,
@@ -186,11 +187,12 @@ async def vehicles_near_route(line_code: str):
     route_rows = await route_pins(line_code)
     places = [p for r in route_rows for p in r.get("stationPlaces") or []]
     if not places:
-        return {"available": False, "vehicles": []}
+        return {"available": False, "source_available": False, "vehicles": []}
     snapshot = await provider.fetch()
     nearby = [v for v in snapshot.vehicles if any(_distance_to_route_km(v.longitude, v.latitude, row["path"]) <= 0.1 for row in route_rows)]
     return {
         "available": bool(nearby),
+        "source_available": snapshot.source not in {"unavailable", "not-configured"},
         "line": line_code.upper(),
         "vehicles": nearby,
         "fetched_at": snapshot.fetched_at,

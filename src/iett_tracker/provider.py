@@ -1,8 +1,6 @@
 from datetime import UTC, datetime, timedelta, timezone
 import asyncio
-import json
 import time
-import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 import httpx
@@ -10,10 +8,9 @@ import httpx
 from .cache import AsyncTTLCache, UpstreamError
 from .config import settings
 from .models import LiveSnapshot, Vehicle
+from .soap import SOURCE_ERRORS, call_soap
 
 ISTANBUL = timezone(timedelta(hours=3))
-# ET.ParseError bir ValueError değildir; İETT hata sayfası döndürdüğünde oluşur.
-SOURCE_ERRORS = (httpx.HTTPError, ValueError, TypeError, AttributeError, ET.ParseError)
 
 
 class IettProvider:
@@ -82,13 +79,18 @@ class IettProvider:
             rows = await asyncio.to_thread(self._fetch_line_soap_rows, code)
             return self._snapshot(rows, f"{settings.iett_wsdl_url}#GetHatOtoKonum_json")
 
-        try:
-            line_snapshot, stale = await self._line_cache.get(
-                code, lambda: self._with_retry(fetch_rows), settings.live_cache_seconds
-            )
-        except UpstreamError:
+        # İki kaynak birlikte sorgulanır; kapalıyken bekleme süreleri toplanmaz.
+        line_result, fleet_snapshot = await asyncio.gather(
+            self._line_cache.get(code, lambda: self._with_retry(fetch_rows), settings.live_cache_seconds),
+            self.fetch(),
+            return_exceptions=True,
+        )
+        if isinstance(line_result, UpstreamError):
             return None
-        fleet_snapshot = await self.fetch()
+        for result in (line_result, fleet_snapshot):
+            if isinstance(result, BaseException):
+                raise result
+        line_snapshot, stale = line_result
         fleet_by_door = {self._door_key(v.door_number): v for v in fleet_snapshot.vehicles if v.door_number}
         merged = []
         for vehicle in line_snapshot.vehicles:
@@ -104,36 +106,17 @@ class IettProvider:
 
     def _fetch_soap_rows(self) -> list[dict]:
         body = "<ns1:GetFiloAracKonum_json />"
-        return self._call_soap("GetFiloAracKonum_json", f"<SOAP-ENV:Body>{body}</SOAP-ENV:Body>")
+        return call_soap(settings.iett_wsdl_url, "GetFiloAracKonum_json", f"<SOAP-ENV:Body>{body}</SOAP-ENV:Body>", settings.iett_request_timeout_seconds)
 
     def _fetch_line_soap_rows(self, line_code: str) -> list[dict]:
         username = escape(settings.iett_api_username or "")
         password = escape(settings.iett_api_password or "")
-        return self._call_soap("GetHatOtoKonum_json", (
+        return call_soap(settings.iett_wsdl_url, "GetHatOtoKonum_json", (
             f"<SOAP-ENV:Header><ns1:AuthHeader><ns1:Username>{username}</ns1:Username>"
             f"<ns1:Password>{password}</ns1:Password></ns1:AuthHeader></SOAP-ENV:Header>"
             f"<SOAP-ENV:Body><ns1:GetHatOtoKonum_json><ns1:HatKodu>{escape(line_code)}</ns1:HatKodu>"
             "</ns1:GetHatOtoKonum_json></SOAP-ENV:Body>"
-        ))
-
-    @staticmethod
-    def _call_soap(method: str, content: str) -> list[dict]:
-        """WSDL'deki AuthHeader tanımı bozuk olduğu için ASMX metodunu doğrudan çağırır."""
-        envelope = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ns1="http://tempuri.org/">'
-            f"{content}</SOAP-ENV:Envelope>"
-        )
-        response = httpx.post(settings.iett_wsdl_url.split("?", 1)[0], content=envelope.encode(), headers={
-            "Content-Type": "text/xml; charset=utf-8",
-            "SOAPAction": f'"http://tempuri.org/{method}"',
-        }, timeout=settings.iett_request_timeout_seconds)
-        response.raise_for_status()
-        root = ET.fromstring(response.content)
-        result = next((node.text for node in root.iter() if node.tag.endswith("Result") and node.text), None)
-        if not result:
-            raise ValueError(f"İETT {method} yanıtında araç sonucu bulunamadı")
-        return json.loads(result)
+        ), settings.iett_request_timeout_seconds)
 
     def _snapshot(self, rows: list[dict], source: str) -> LiveSnapshot:
         vehicles: list[Vehicle] = []
